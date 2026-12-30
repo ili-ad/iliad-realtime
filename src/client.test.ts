@@ -375,3 +375,81 @@ describe("createRealtimeClient", () => {
     expect(JSON.stringify(runtime.diagnostics)).not.toContain(secret);
   });
 });
+
+describe("lifecycle boundaries", () => {
+  it("does not fetch a credential if a state observer stops startup", async () => {
+    const r = harness();
+    r.client.subscribeState((s) => {
+      if (s === "connecting") r.client.stop();
+    });
+    await r.client.start();
+    expect(r.getCredential).not.toHaveBeenCalled();
+    expect(r.client.state()).toBe("disconnected");
+  });
+
+  it.each([
+    "connecting",
+    "credential_refresh_requested",
+    "resync_started",
+    "reconnect_scheduled",
+  ] as const)("honors stop during %s", async (type) => {
+    vi.useFakeTimers();
+    const r = harness();
+    r.client.subscribeDiagnostics((d) => {
+      if (d.type === type) r.client.stop();
+    });
+    await r.client.start();
+    r.sockets[0]?.disconnect(4401);
+    if (type === "reconnect_scheduled") expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(r.createSocket).toHaveBeenCalledTimes(type === "connecting" ? 0 : 1);
+    if (type === "credential_refresh_requested")
+      expect(r.refreshCredential).not.toHaveBeenCalled();
+    expect(r.resync).not.toHaveBeenCalled();
+    expect(r.client.state()).toBe("disconnected");
+  });
+
+  it("does not deliver after decode stops and restarts", async () => {
+    const r = harness({
+      decodeEvent: () => {
+        r.client.stop();
+        void r.client.start();
+        return { value: "stale" };
+      },
+    });
+    await r.client.start();
+    r.sockets[0].message({});
+    expect(r.events).toEqual([]);
+    await Promise.resolve();
+    expect(r.sockets).toHaveLength(2);
+  });
+
+  it("stops dispatch to later subscribers after shutdown", async () => {
+    const r = harness();
+    const later = vi.fn();
+    r.client.subscribe(() => r.client.stop());
+    r.client.subscribe(later);
+    await r.client.start();
+    r.sockets[0].message({ value: "one" });
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it("counts short opens until exhaustion, resetting only after a stable connection", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const r = harness({ reconnect: { maxAttempts: 1, initialDelayMs: 100 } });
+    await r.client.start();
+    r.sockets[0].open();
+    r.sockets[0].disconnect();
+    await vi.advanceTimersByTimeAsync(100);
+    r.sockets[1].open();
+    await vi.advanceTimersByTimeAsync(30000);
+    r.sockets[1].disconnect();
+    await vi.advanceTimersByTimeAsync(100);
+    r.sockets[2].open();
+    r.sockets[2].disconnect();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(r.sockets).toHaveLength(3);
+    expect(r.resync).toHaveBeenCalledTimes(2);
+    expect(r.client.state()).toBe("degraded");
+  });
+});

@@ -9,6 +9,8 @@ import type {
   RealtimeSubscription,
 } from "./types";
 
+const STABLE_CONNECTION_MS = 30_000;
+
 const DEFAULT_RECONNECT_POLICY: RealtimeReconnectPolicy = {
   maxAttempts: 5,
   initialDelayMs: 400,
@@ -87,8 +89,19 @@ export function createRealtimeClient<TEvent>(
     lifecycle === expectedLifecycle &&
     (expectedGeneration === undefined || generation === expectedGeneration);
 
+  // A callback can synchronously stop, restart, or close the current socket.
+  const checkpoint = () => {
+    const epoch = lifecycle;
+    const id = generation;
+    const transport = socket;
+    return () =>
+      lifecycle === epoch && generation === id && socket === transport;
+  };
+
   const emitDiagnostic = (diagnostic: RealtimeDiagnostic) => {
+    const unchanged = checkpoint();
     for (const consumer of diagnosticConsumers) {
+      if (!unchanged() || !active) return;
       try {
         consumer(diagnostic);
       } catch {
@@ -100,7 +113,9 @@ export function createRealtimeClient<TEvent>(
   const setState = (state: RealtimeConnectionState) => {
     if (connectionState === state) return;
     connectionState = state;
+    const unchanged = checkpoint();
     for (const consumer of stateConsumers) {
+      if (!unchanged() || state !== connectionState) return;
       try {
         consumer(state);
       } catch {
@@ -133,8 +148,9 @@ export function createRealtimeClient<TEvent>(
   };
 
   const degrade = (diagnostic: RealtimeDiagnostic) => {
+    const unchanged = checkpoint();
     emitDiagnostic(diagnostic);
-    setState("degraded");
+    if (unchanged()) setState("degraded");
   };
 
   const openSocket = (nextCredential: string, expectedLifecycle: number) => {
@@ -142,6 +158,7 @@ export function createRealtimeClient<TEvent>(
     const nextGeneration = generation + 1;
     generation = nextGeneration;
     emitDiagnostic({ type: "connecting", generation: nextGeneration });
+    if (!current(expectedLifecycle, nextGeneration)) return;
     let nextSocket: RealtimeSocket;
     try {
       nextSocket = options.createSocket({
@@ -149,7 +166,8 @@ export function createRealtimeClient<TEvent>(
         generation: nextGeneration,
       });
     } catch {
-      degrade({ type: "socket_error", generation: nextGeneration });
+      if (current(expectedLifecycle, nextGeneration))
+        degrade({ type: "socket_error", generation: nextGeneration });
       return;
     }
     if (!current(expectedLifecycle, nextGeneration)) {
@@ -163,11 +181,14 @@ export function createRealtimeClient<TEvent>(
     }
     socket = nextSocket;
 
+    const attached = checkpoint();
+    let openedAt: number | undefined;
     nextSocket.onopen = () => {
       if (!current(expectedLifecycle, nextGeneration) || socket !== nextSocket)
         return;
-      reconnectAttempts = 0;
+      openedAt ??= performance.now();
       setState("connected");
+      if (!attached()) return;
       emitDiagnostic({ type: "connected", generation: nextGeneration });
     };
     nextSocket.onmessage = (message) => {
@@ -179,14 +200,17 @@ export function createRealtimeClient<TEvent>(
       } catch {
         decoded = null;
       }
+      if (!attached()) return;
       if (decoded === null) {
         emitDiagnostic({ type: "event_rejected", generation: nextGeneration });
         return;
       }
       for (const consumer of eventConsumers) {
+        if (!attached()) return;
         try {
           consumer(decoded);
         } catch {
+          if (!attached()) return;
           emitDiagnostic({
             type: "event_handler_failed",
             generation: nextGeneration,
@@ -202,21 +226,32 @@ export function createRealtimeClient<TEvent>(
     nextSocket.onclose = (closeEvent) => {
       if (!current(expectedLifecycle, nextGeneration) || socket !== nextSocket)
         return;
+      if (
+        openedAt !== undefined &&
+        performance.now() - openedAt >= STABLE_CONNECTION_MS
+      ) {
+        reconnectAttempts = 0;
+      }
       socket = null;
+      const closed = checkpoint();
       detachSocket(nextSocket);
+      if (!closed()) return;
       emitDiagnostic({
         type: "closed",
         generation: nextGeneration,
         closeCode: closeEvent.code,
       });
+      if (!closed()) return;
       let shouldReconnect = closeEvent.code !== 1000;
       try {
         shouldReconnect =
           options.shouldReconnect?.(closeEvent) ?? shouldReconnect;
       } catch {
-        degrade({ type: "socket_error", generation: nextGeneration });
+        if (current(expectedLifecycle, nextGeneration))
+          degrade({ type: "socket_error", generation: nextGeneration });
         return;
       }
+      if (!closed()) return;
       if (!shouldReconnect) {
         setState("disconnected");
         return;
@@ -227,13 +262,17 @@ export function createRealtimeClient<TEvent>(
       }
       reconnectAttempts += 1;
       setState("reconnecting");
+      if (!closed()) return;
       const delayMs = reconnectDelay(reconnectAttempts);
+      if (!closed()) return;
       emitDiagnostic({
         type: "reconnect_scheduled",
         attempt: reconnectAttempts,
         delayMs,
       });
+      if (!closed()) return;
       reconnectTimer = setTimeout(() => {
+        if (!closed()) return;
         reconnectTimer = null;
         void reconnect(closeEvent, expectedLifecycle);
       }, delayMs);
@@ -245,51 +284,56 @@ export function createRealtimeClient<TEvent>(
     expectedLifecycle: number,
   ) => {
     if (!current(expectedLifecycle)) return;
+    const pending = checkpoint();
     const attempt = reconnectAttempts;
     let nextCredential = credential;
     let shouldRefresh = false;
     try {
       shouldRefresh = options.shouldRefreshCredential?.(closeEvent) ?? false;
     } catch {
-      degrade({ type: "credential_acquisition_failed", attempt });
+      if (pending())
+        degrade({ type: "credential_acquisition_failed", attempt });
       return;
     }
+    if (!pending()) return;
     if (shouldRefresh) {
       emitDiagnostic({ type: "credential_refresh_requested", attempt });
+      if (!pending()) return;
       try {
         nextCredential =
           await (options.credentialProvider.refreshCredential?.() ??
             options.credentialProvider.getCredential());
       } catch {
-        if (current(expectedLifecycle)) {
+        if (pending()) {
           degrade({ type: "credential_acquisition_failed", attempt });
         }
         return;
       }
     }
-    if (!current(expectedLifecycle)) return;
+    if (!pending()) return;
     if (nextCredential === null) {
       try {
         nextCredential = await options.credentialProvider.getCredential();
       } catch {
-        if (current(expectedLifecycle)) {
+        if (pending()) {
           degrade({ type: "credential_acquisition_failed", attempt });
         }
         return;
       }
     }
-    if (!current(expectedLifecycle)) return;
+    if (!pending()) return;
     credential = nextCredential;
     emitDiagnostic({ type: "resync_started", attempt });
+    if (!pending()) return;
     try {
       await options.resync({ attempt, closeCode: closeEvent.code });
     } catch {
-      if (current(expectedLifecycle)) {
+      if (pending()) {
         degrade({ type: "resync_failed", attempt });
       }
       return;
     }
-    if (!current(expectedLifecycle)) return;
+    if (!pending()) return;
     emitDiagnostic({ type: "resync_completed", attempt });
     openSocket(nextCredential, expectedLifecycle);
   };
@@ -302,6 +346,7 @@ export function createRealtimeClient<TEvent>(
       const expectedLifecycle = lifecycle;
       reconnectAttempts = 0;
       setState("connecting");
+      if (!current(expectedLifecycle)) return;
       let initialCredential: string;
       try {
         initialCredential = await options.credentialProvider.getCredential();
@@ -329,6 +374,7 @@ export function createRealtimeClient<TEvent>(
       }
       const activeSocket = socket;
       socket = null;
+      const stopped = checkpoint();
       detachSocket(activeSocket);
       if (activeSocket) {
         try {
@@ -337,7 +383,7 @@ export function createRealtimeClient<TEvent>(
           // Cleanup remains complete when a transport cannot close again.
         }
       }
-      setState("disconnected");
+      if (stopped()) setState("disconnected");
     },
 
     state() {

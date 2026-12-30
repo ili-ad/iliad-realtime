@@ -52,3 +52,5 @@ This repository is a bounded extraction from `ntomono01`:
 
 The extraction does not rewrite or remove the source package. No license is
 asserted or added by this extraction.
+
+Reconnect attempts accumulate across short-lived socket opens. The budget resets after 30 seconds of continuous connection or an explicit stop and restart.
